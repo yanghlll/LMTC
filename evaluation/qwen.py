@@ -78,7 +78,7 @@ class QwenOmni:
         if "image" in item:
             return ["image", "audio"], dict(images=[from_bytes(read_image, item["image"])], audio=[from_bytes(read_audio, item["audio"])]), False
         path = str(item["video"])
-        frames, duration = read_video(path, protocol["max_patches"], protocol["total_patches"])
+        frames, duration = read_video(path, protocol["max_patches"], protocol["total_patches"], protocol["decoder_threads"])
         if "audio" in item:
             return ["video", "audio"], dict(videos=[frames], audio=[read_audio(item["audio"])]), False
         if not has_audio(path):

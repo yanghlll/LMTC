@@ -5,7 +5,6 @@ import librosa
 import numpy as np
 import torch
 from PIL import Image
-from torchvision import io
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 
@@ -29,16 +28,36 @@ def sample(total, native_fps, fps=2.0):
     return torch.linspace(0, total - 1, n - n % 2).round().long()
 
 
-def read_video(path, max_patches, total_patches):
+def decode(path):
+    with av.open(path, metadata_errors="ignore") as container:
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        try:
+            yield from container.decode(video=0)
+        except av.error.FFmpegError:
+            pass
+
+
+def read_frames_sequentially(path):
+    with av.open(path, metadata_errors="ignore") as container:
+        native_fps = float(container.streams.video[0].average_rate)
+    last = {frame.pts: i for i, frame in enumerate(decode(path))}
+    order = [last[pts] for pts in sorted(last) if pts >= 0]
+    chosen = [order[i] for i in sample(len(order), native_fps).tolist()]
+    wanted = set(chosen)
+    frames = {i: frame.to_rgb().to_ndarray() for i, frame in enumerate(decode(path)) if i in wanted}
+    return np.stack([frames[i] for i in chosen]), len(order), native_fps
+
+
+def read_video(path, max_patches, total_patches, threads):
     try:
         import decord
-        reader = decord.VideoReader(path, num_threads=1)
+        reader = decord.VideoReader(path, num_threads=threads)
         total, native_fps = len(reader), reader.get_avg_fps()
-        frames = torch.from_numpy(reader.get_batch(sample(total, native_fps).tolist()).asnumpy()).permute(0, 3, 1, 2)
+        frames = reader.get_batch(sample(total, native_fps).tolist()).asnumpy()
     except Exception:
-        video, _, info = io.read_video(path, pts_unit="sec", output_format="TCHW")
-        total, native_fps = len(video), info["video_fps"]
-        frames = video[sample(total, native_fps)]
+        frames, total, native_fps = read_frames_sequentially(path)
+    frames = torch.from_numpy(frames).permute(0, 3, 1, 2)
     low = 128 * UNIT
     high = max(min(max_patches * UNIT, total_patches * UNIT / len(frames) * 2), int(low * 1.05))
     size = smart_resize(*frames.shape[-2:], low, high)

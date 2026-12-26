@@ -76,3 +76,5 @@ python benchmark.py --model Qwen/Qwen2.5-Omni-7B --codebook codebooks/qwen7b.pt 
 ```
 
 `benchmark.py` reports decode latency, throughput and KV memory for LMTC and for BF16 with FlashAttention-2. Contexts longer than the video are built by repeating its media tokens at shifted positions.
+
+Accuracy is measured with the dense cache. Both caches hold the same codes up to rounding ties, but they compute attention at different precision, so long greedy generations can diverge.
