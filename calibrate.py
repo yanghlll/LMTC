@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 
 import cv2
-import decord
 import numpy as np
 import torch
 
@@ -22,6 +21,7 @@ SECONDS, MAX_NEW_TOKENS, SINK_RATIO = 30.0, 512, 10.0
 
 
 def read_clip(path):
+    import decord
     reader = decord.VideoReader(str(path), num_threads=1)
     native = reader.get_avg_fps()
     stop = min(len(reader), int(SECONDS * native))
