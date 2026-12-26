@@ -1,0 +1,17 @@
+torch==2.6.0
+torchvision==0.21.0
+transformers==4.52.3
+flash-attn==2.7.4.post1
+accelerate
+triton
+ninja
+numpy==1.26.4
+scipy
+pandas
+pyarrow
+av
+decord==0.6.0
+librosa==0.11.0
+soundfile
+opencv-python-headless
+Pillow
