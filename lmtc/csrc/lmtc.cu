@@ -31,6 +31,7 @@ struct SegArgs {
     const int* seg;
     const float2* segcs;
     const float2* trig;
+    const uint4* tfrag;
     const int* step;
     const int* new_slot;
     int nseg_cap, nsplit, spb, gsplit;
@@ -76,7 +77,7 @@ struct SmemA {
     int lt[8][4][32];
     float qcl[8][4][32];
     int slot[D];
-    float mu[D];
+    float mu[AW][D];
     float2 cs[HALF];
     __nv_bfloat16 qb[R][D];
     float wm[AW][8], wl[AW][8], wb[AW][8][4];
@@ -247,7 +248,7 @@ __device__ __forceinline__ void tab_pairs(const SmemA& s, const float2* tr, int 
 
 __device__ __noinline__ void prepare_segment(SmemA& s, float* tab, int tabw, const LayerArgs& la, const __nv_bfloat16* qg,
                                      int h, int m, bool is1d, const int* sp, int& o1, int& o2,
-                                     const float2* trig) {
+                                     const float2* trig, const uint4* tfrag) {
     const int tid = threadIdx.x, NT = 32 * AW, lane = tid & 31, warp = tid >> 5;
     for (int i = tid; i < 8 * HALF; i += NT) {
         const int g = i >> 6, j = i & 63;
@@ -307,24 +308,62 @@ __device__ __noinline__ void prepare_segment(SmemA& s, float* tab, int tabw, con
             }
         }
     }
+    if (is1d) {
+        const int g = lane >> 2, q = lane & 3, base = 64 * warp;
+        o1 = o2 = 0;
+        if (base <= sp[0]) {
+            const float* mu = s.mu[warp];
+            unsigned ah[8][2], al[8][2];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    unsigned short hi[2], lo[2];
+                    #pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const int j = 16 * (k & 3) + 8 * e + 2 * q + u;
+                        const float qa = s.qs[g][j], qb = s.qs[g][j + HALF], ma = mu[j], mb = mu[j + HALF];
+                        split_bf16(k < 4 ? qa * ma + qb * mb : qb * ma - qa * mb, hi[u], lo[u]);
+                    }
+                    ah[k][e] = hi[0] | ((unsigned)hi[1] << 16); al[k][e] = lo[0] | ((unsigned)lo[1] << 16);
+                }
+            for (int tile = 0; tile < 4; ++tile) {
+                float c[2][2][4] = {};
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint4 b = __ldg(tfrag + (k * 4 + tile) * 32 + lane);
+                    mma(c[k >> 2][0], ah[k][0], al[k][0], ah[k][1], al[k][1], b.x, b.y);
+                    mma(c[k >> 2][1], ah[k][0], 0u, ah[k][1], 0u, b.z, b.w);
+                }
+                #pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int d = 8 * tile + 2 * q + u, up = base + 32 + d, down = base + 31 - d;
+                    const float even = c[0][0][u] + c[0][0][2 + u] + c[0][1][u], odd = c[1][0][u] + c[1][0][2 + u] + c[1][1][u];
+                    if (up <= sp[0]) tab[g * tabw + up] = even + odd;
+                    if (down <= sp[0]) tab[g * tabw + down] = even - odd;
+                }
+            }
+        }
+        __syncthreads();
+        return;
+    }
     __syncthreads();
     for (int i = tid; i < 8 * HALF; i += NT) {
         const int g = i >> 6, j = i & 63;
-        const float qa = s.qs[g][j], qb = s.qs[g][j + HALF], ma = s.mu[j], mb = s.mu[j + HALF];
+        const float qa = s.qs[g][j], qb = s.qs[g][j + HALF], ma = s.mu[0][j], mb = s.mu[0][j + HALF];
         s.qs[g][j] = qa * ma + qb * mb; s.qs[g][j + HALF] = qb * ma - qa * mb;
     }
     __syncthreads();
-    const int n0 = sp[0] + 1, n1 = is1d ? 0 : sp[1] + 1, n2 = is1d ? 0 : sp[2] + 1, ne = n0 + n1 + n2;
+    const int n0 = sp[0] + 1, n1 = sp[1] + 1, n2 = sp[2] + 1, ne = n0 + n1 + n2;
     o1 = n0; o2 = n0 + n1;
     for (int en = tid; en < ne; en += NT) {
-        const int sec = is1d ? 0 : (en < n0 ? 0 : (en < n0 + n1 ? 1 : 2));
+        const int sec = en < n0 ? 0 : (en < n0 + n1 ? 1 : 2);
         const int dl = en - (sec == 0 ? 0 : (sec == 1 ? n0 : n0 + n1));
         const float2* tr = trig + (size_t)dl * HALF;
         float v[8];
         #pragma unroll
         for (int g = 0; g < 8; ++g) v[g] = 0.f;
-        if (is1d) { tab_pairs<16>(s, tr, 0, v); tab_pairs<16>(s, tr, 16, v); tab_pairs<16>(s, tr, 32, v); tab_pairs<16>(s, tr, 48, v); }
-        else if (sec == 0) tab_pairs<16>(s, tr, 0, v);
+        if (sec == 0) tab_pairs<16>(s, tr, 0, v);
         else { const int j0 = sec == 1 ? 16 : 40; tab_pairs<16>(s, tr, j0, v); tab_pairs<8>(s, tr, j0 + 16, v); }
         #pragma unroll
         for (int g = 0; g < 8; ++g) tab[g * tabw + en] = v[g];
@@ -444,21 +483,27 @@ __device__ void merge_splits(SmemA& s, float* wo, WS& st, const AttnArgs& aa, in
     const float* lse = aa.lse + (size_t)bh * splits * R;
     for (int hd = warp; hd < R; hd += AW) {
         float M = -INFINITY;
-        for (int x = lane; x < splits; x += 32) M = fmaxf(M, __ldcg(lse + x * R + hd));
+        for (int x = lane; x < splits; x += 128) {
+            float l[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) l[u] = x + 32 * u < splits ? __ldcg(lse + (x + 32 * u) * R + hd) : -INFINITY;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) M = fmaxf(M, l[u]);
+        }
         #pragma unroll
         for (int o = 16; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
         float L = 0.f; float4 O = make_float4(0.f, 0.f, 0.f, 0.f);
         const float4* pp = reinterpret_cast<const float4*>(aa.part + ((size_t)bh * splits * R + hd) * D) + lane;
-        for (int x0 = 0; x0 < splits; x0 += 8) {
-            float l[8]; float4 v[8];
+        for (int x0 = 0; x0 < splits; x0 += 16) {
+            float l[16]; float4 v[16];
             #pragma unroll
-            for (int u = 0; u < 8; ++u) {
+            for (int u = 0; u < 16; ++u) {
                 const int x = min(x0 + u, splits - 1);
                 l[u] = x0 + u < splits ? __ldcg(lse + x * R + hd) : -INFINITY;
                 v[u] = __ldcg(pp + (size_t)x * R * (D / 4));
             }
             #pragma unroll
-            for (int u = 0; u < 8; ++u) {
+            for (int u = 0; u < 16; ++u) {
                 const float e = l[u] == -INFINITY ? 0.f : __expf(l[u] - M);
                 L += e; O.x = fmaf(e, v[u].x, O.x); O.y = fmaf(e, v[u].y, O.y); O.z = fmaf(e, v[u].z, O.z); O.w = fmaf(e, v[u].w, O.w);
             }
@@ -623,7 +668,10 @@ lmtc_attn(LayerArgs la, SegArgs sa, AttnArgs aa) {
         {
             const int t = threadIdx.x;
             if (t < 32) cp16(s.slot + 4 * t, la.slot + (h * 3 + m) * D + 4 * t);
-            else if (t < 64) cp16(s.mu + 4 * (t - 32), la.mu + (h * 3 + m) * D + 4 * (t - 32));
+            else if (t < 64) {
+                for (int w = 0; w < (sg[3] ? AW : 1); ++w)
+                    cp16(s.mu[w] + 4 * (t - 32), la.mu + ((sg[3] ? NKV * (w + 1) + h : h) * 3 + m) * D + 4 * (t - 32));
+            }
             else if (t < 96) cp16(s.cs + 2 * (t - 64), sa.segcs + (size_t)sid * HALF + 2 * (t - 64));
             if (sid == first) for (int i = t; i < R * D / 8; i += 32 * AW) cp16(&s.qb[0][0] + 8 * i, qg + 8 * i);
         }
@@ -641,7 +689,7 @@ lmtc_attn(LayerArgs la, SegArgs sa, AttnArgs aa) {
         cp_wait<1>(); __syncthreads();
         int o1 = 0, o2 = 0;
         const bool is1d = sg[3] != 0;
-        prepare_segment(s, tab, aa.tabw, la, qg, h, m, is1d, sg + 4, o1, o2, sa.trig);
+        prepare_segment(s, tab, aa.tabw, la, qg, h, m, is1d, sg + 4, o1, o2, sa.trig, sa.tfrag);
         const int K = la.kact[h * 3 + m];
         cp_wait<0>(); __syncwarp();
         #pragma unroll
@@ -865,11 +913,12 @@ LayerArgs layer_args(std::vector<torch::Tensor>& karena, std::vector<int64_t>& k
     return la;
 }
 
-SegArgs seg_args(torch::Tensor& seg, torch::Tensor& segcs, torch::Tensor& trig, torch::Tensor& step, torch::Tensor& new_slot,
+SegArgs seg_args(torch::Tensor& seg, torch::Tensor& segcs, torch::Tensor& trig, torch::Tensor& tfrag, torch::Tensor& step, torch::Tensor& new_slot,
                  int nsplit, int spb) {
     SegArgs sa; sa.gsplit = 1;
     sa.seg = ip(seg); sa.segcs = reinterpret_cast<const float2*>(segcs.data_ptr<float>());
     sa.trig = reinterpret_cast<const float2*>(trig.data_ptr<float>());
+    sa.tfrag = reinterpret_cast<const uint4*>(tfrag.data_ptr<float>());
     sa.step = ip(step); sa.new_slot = ip(new_slot);
     sa.nseg_cap = (int)seg.size(0); sa.nsplit = nsplit; sa.spb = spb;
     return sa;
@@ -893,7 +942,7 @@ void attn(torch::Tensor q, torch::Tensor knew, torch::Tensor vnew, std::vector<t
           std::vector<int64_t> khoff, std::vector<int64_t> kstride,
           std::vector<torch::Tensor> varena, std::vector<int64_t> vcap, std::vector<torch::Tensor> tok,
           torch::Tensor slot, torch::Tensor kact, torch::Tensor mu, torch::Tensor fact, torch::Tensor pfrag, torch::Tensor slowmap, torch::Tensor nslow,
-          torch::Tensor kt, torch::Tensor vt, torch::Tensor seg, torch::Tensor segcs, torch::Tensor trig,
+          torch::Tensor kt, torch::Tensor vt, torch::Tensor seg, torch::Tensor segcs, torch::Tensor trig, torch::Tensor tfrag,
           torch::Tensor step, torch::Tensor new_slot, int nsplit, int spb, int tabw,
           torch::Tensor part, torch::Tensor lse, torch::Tensor counter, torch::Tensor out,
           torch::Tensor live, torch::Tensor live_off, int tailc, int gsplit,
@@ -901,7 +950,7 @@ void attn(torch::Tensor q, torch::Tensor knew, torch::Tensor vnew, std::vector<t
     TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && q.is_contiguous() && q.size(1) == NQ && q.size(2) == D);
     TORCH_CHECK(knew.is_contiguous() && vnew.is_contiguous() && out.is_contiguous());
     LayerArgs la = layer_args(karena, khoff, kstride, varena, vcap, tok, slot, kact, mu, fact, pfrag, slowmap, nslow, kt, vt);
-    SegArgs sa = seg_args(seg, segcs, trig, step, new_slot, nsplit, spb);
+    SegArgs sa = seg_args(seg, segcs, trig, tfrag, step, new_slot, nsplit, spb);
     sa.live = ip(live); sa.live_off = ip(live_off); sa.tailc = tailc; sa.gsplit = gsplit;
     AttnArgs aa;
     aa.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
@@ -927,14 +976,14 @@ void encode(std::vector<torch::Tensor> karena, std::vector<int64_t> khoff, std::
              std::vector<torch::Tensor> varena, std::vector<int64_t> vcap, std::vector<torch::Tensor> tok,
              torch::Tensor slot, torch::Tensor kact, torch::Tensor mu, torch::Tensor fact,
              torch::Tensor pfrag, torch::Tensor slowmap, torch::Tensor nslow,
-             torch::Tensor kt, torch::Tensor vt, torch::Tensor seg, torch::Tensor segcs, torch::Tensor trig,
+             torch::Tensor kt, torch::Tensor vt, torch::Tensor seg, torch::Tensor segcs, torch::Tensor trig, torch::Tensor tfrag,
              torch::Tensor step, torch::Tensor new_slot, torch::Tensor K, torch::Tensor V, torch::Tensor genc,
              torch::Tensor gtok, torch::Tensor cs, torch::Tensor ffrag, torch::Tensor fastmap, torch::Tensor nfast) {
     TORCH_CHECK(K.is_contiguous() && V.is_contiguous() && K.size(0) == NKV && K.size(2) == D);
     const int n = (int)genc.size(0);
     if (!n) return;
     LayerArgs la = layer_args(karena, khoff, kstride, varena, vcap, tok, slot, kact, mu, fact, pfrag, slowmap, nslow, kt, vt);
-    SegArgs sa = seg_args(seg, segcs, trig, step, new_slot, 0, 1);
+    SegArgs sa = seg_args(seg, segcs, trig, tfrag, step, new_slot, 0, 1);
     const auto stream = c10::cuda::getCurrentCUDAStream(K.get_device());
     const size_t bytes = sizeof(EncWarp) * EW;
     static int configured = -1;

@@ -17,20 +17,24 @@ def compact(mask):
     return torch.where(torch.arange(D) < count[..., None], order, -1), count
 
 
-def fragments(matrix, columns):
-    B = torch.zeros(*matrix.shape[:2], 80, 112)
-    picked = torch.gather(matrix, 2, columns.clamp(min=0)[..., None].expand_as(matrix)) * (columns >= 0)[..., None]
-    B[..., :matrix.shape[-1], :] = picked[..., :112, :].transpose(-1, -2)
+def pack_fragments(B):
     hi = B.to(torch.bfloat16)
     lo = (B - hi.float()).to(torch.bfloat16)
     lane = torch.arange(32)
-    r = 16 * torch.arange(5)[:, None, None] + 2 * (lane % 4)
-    n = 8 * torch.arange(14)[:, None] + lane // 4
+    r = 16 * torch.arange(B.shape[-2] // 16)[:, None, None] + 2 * (lane % 4)
+    n = 8 * torch.arange(B.shape[-1] // 8)[:, None] + lane // 4
 
     def pack(x, row):
         a, b = (x[..., row + i, n].view(torch.int16).int() & 0xFFFF for i in (0, 1))
         return a | (b << 16)
     return torch.stack([pack(x, row) for x in (hi, lo) for row in (r, r + 8)], -1).contiguous().view(torch.float32)
+
+
+def fragments(matrix, columns):
+    B = torch.zeros(*matrix.shape[:2], 80, 112)
+    picked = torch.gather(matrix, 2, columns.clamp(min=0)[..., None].expand_as(matrix)) * (columns >= 0)[..., None]
+    B[..., :matrix.shape[-1], :] = picked[..., :112, :].transpose(-1, -2)
+    return pack_fragments(B)
 
 
 class PackedCodebook:
@@ -57,11 +61,14 @@ class PackedCodebook:
         slot = (self.bits | self.kind << 4 | self.index << 8 | self.offset << 16) * active
         ints = [x.int().contiguous().to(device) for x in (slot, self.active, slow_map, slow_count, fast_map, fast_count)]
         self.slot, self.kact, self.slow_map, self.slow_count, self.fast_map, self.fast_count = ints
-        self.mu, self.fact = cb.mu.float().contiguous().to(device), fact.contiguous().to(device)
+        shifted = [rotate(cb.mu.double(), cos_sin(torch.full((3,), 64 * w + 31.5, dtype=torch.float64), cb.inv)) for w in range(4)]
+        self.mu, self.fact = torch.cat([cb.mu, *shifted], 1).float().contiguous().to(device), fact.contiguous().to(device)
         self.p_frag = torch.stack([fragments(x, c) for x, c in zip(pact, slow_map)]).to(device)
         self.f_frag = torch.stack([fragments(x, c) for x, c in zip(fact, slow_map)]).to(device)
         delta = torch.arange(256, dtype=torch.float64)[:, None] * cb.inv
         self.trig = torch.stack([torch.cos(delta), torch.sin(delta)], -1).float().contiguous().to(device)
+        half = (torch.arange(32, dtype=torch.float64)[:, None] + 0.5) * cb.inv
+        self.trig_frag = torch.cat([pack_fragments(x.float().T) for x in (torch.cos(half), torch.sin(half))]).to(device)
         self.kernel = load_kernel(self.repeat, cb.heads)
         self.kernel.set_constants(cb.slow.int(), cb.fast.int())
 
@@ -226,7 +233,7 @@ class PackedLMTCCache(Cache):
 
     def arguments(self, l):
         return (self.K[l], self.offset[l], self.stride[l], self.V[l], self.caps, self.tokens, *self.book.layer(l),
-                self.tail_K[l], self.tail_V[l], self.segments, self.segment_trig, self.book.trig, self.step, self.new_slot)
+                self.tail_K[l], self.tail_V[l], self.segments, self.segment_trig, self.book.trig, self.book.trig_frag, self.step, self.new_slot)
 
     def encode(self, l, K, V):
         K, V, book = K.contiguous(), V.contiguous(), self.book
