@@ -2,13 +2,10 @@ import argparse
 import json
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 
-from evaluation.benchmarks import QWEN
-from evaluation.media import UNIT, read_audio, smart_resize
-from evaluation.qwen import QwenOmni
+from evaluation.model import load_model
 from lmtc.stats import build_codebook, weight_metric
 
 CLIPS = ("0QdEYUt4LL8", "AiZKoCH3n7U", "02XbmweOzOY", "WkBkvlUoZpU")
@@ -17,23 +14,7 @@ DESCRIBE = ("Describe this video and its audio in as much detail as possible: th
 EVENTS = ("What are the main events in this video? Explain them in the order in which they happen, and say what can be "
           "heard at each moment.")
 CHOICE = "{}\nOptions:\n{}\nAnswer with the option letter, then explain your choice."
-SECONDS, MAX_NEW_TOKENS, SINK_RATIO = 30.0, 512, 10.0
-
-
-def read_clip(path):
-    import decord
-    reader = decord.VideoReader(str(path), num_threads=1)
-    native = reader.get_avg_fps()
-    stop = min(len(reader), int(SECONDS * native))
-    index = np.arange(0, stop, max(1, round(native / 2)))
-    index = index[:len(index) // 2 * 2]
-    frames = reader.get_batch(index).asnumpy()
-    size = smart_resize(*frames.shape[1:3], 128 * UNIT, 128 * UNIT)
-    h, w = smart_resize(*size, 128 * UNIT, 768 * UNIT)
-    if frames.shape[1:3] != (h, w):
-        frames = np.stack([cv2.resize(f, (w, h), interpolation=cv2.INTER_AREA) for f in frames])
-    duration = stop / native
-    return frames, read_audio(str(path), duration), len(index) / duration
+MAX_NEW_TOKENS, SINK_RATIO = 512, 10.0
 
 
 def first_questions(rows):
@@ -46,7 +27,7 @@ def first_questions(rows):
 @torch.inference_mode()
 def collect(model, root):
     chosen = first_questions(json.loads((root / "qa.json").read_text()))
-    heads = model.thinker.config.text_config.num_key_value_heads
+    heads = model.config.num_key_value_heads
     keys, norms, sinks = [[] for _ in model.layers], [], set()
     samples = [[[] for _ in range(3)] for _ in model.layers]
     hooks = [layer.self_attn.k_proj.register_forward_hook(lambda _, a, out, store=store: store.append(out[0].float().cpu()))
@@ -61,11 +42,9 @@ def collect(model, root):
             store.clear()
 
     for clip in CLIPS:
-        frames, wav, fps = read_clip(root / "Videos" / clip / f"{clip}_video.mp4")
         row = chosen[clip]
         for prompt in (DESCRIBE, CHOICE.format(row["Question"], "\n".join(row["Choice"])), EVENTS):
-            text = model.render(["video"], prompt, QWEN, None)
-            request = model.encode(text, dict(videos=[frames], audio=[wav]), True, fps)
+            request = model.prepare_clip(str(root / "Videos" / clip / f"{clip}_video.mp4"), prompt)
             norms.clear()
             cache = model.prefill(request)
             if prompt is DESCRIBE:
@@ -95,8 +74,8 @@ def main():
     parser.add_argument("--daily-omni", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    model = QwenOmni(args.model)
-    config = model.thinker.config.text_config
+    model = load_model(args.model)
+    config = model.config
     keys, protect = collect(model, args.daily_omni)
     heads = config.num_key_value_heads
     metrics = []

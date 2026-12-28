@@ -7,9 +7,10 @@ import time
 import numpy as np
 import torch
 from flash_attn import flash_attn_with_kvcache
+from transformers.cache_utils import Cache
 
 from evaluation.benchmarks import BENCHMARKS
-from evaluation.qwen import QwenOmni
+from evaluation.model import load_model
 from lmtc.codec import cos_sin, rotate
 from lmtc.decode import fused_decoding
 from lmtc.packed import PackedCodebook, PackedLMTCCache
@@ -17,10 +18,9 @@ from lmtc.packed import PackedCodebook, PackedLMTCCache
 WARMUP = 16
 
 
-class FlashCache:
-    is_compileable = False
-
+class FlashCache(Cache):
     def __init__(self, layers, batch, steps):
+        super().__init__()
         self.K, self.V = [], []
         for K, V in layers:
             for x, store in ((K, self.K), (V, self.V)):
@@ -54,7 +54,7 @@ class Workload:
         for hook in hooks:
             hook.remove()
         self.labels, self.pos = request.labels[:n], request.pos[:, :n].T.numpy()
-        self.inv = model.thinker.model.rotary_emb.inv_freq.double().cpu()
+        self.inv = model.lm.model.rotary_emb.inv_freq.double().cpu()
         self.raw = [k.view(n, -1, 128).transpose(0, 1) for k in raw]
         self.K, self.V = [k[0].cpu() for k in cache.key_cache], [v[0].cpu() for v in cache.value_cache]
         self.first = int(np.flatnonzero(self.labels)[0])
@@ -89,17 +89,18 @@ def build(method, book, work, context, batch, steps):
 
 def measure(model, method, book, work, context, batch, steps):
     cache, start = build(method, book, work, context, batch, WARMUP + steps)
-    thinker = model.thinker
+    lm = model.lm
     tokens = torch.randint(1000, 100000, (WARMUP + steps, batch, 1), generator=torch.Generator().manual_seed(0)).cuda()
-    embeds = thinker.get_input_embeddings()(tokens)
+    embeds = lm.get_input_embeddings()(tokens)
     x, at = embeds[0].clone(), torch.tensor([context], device="cuda")
-    pos = torch.full((3, batch, 1), start, device="cuda")
+    shape = (3, batch, 1) if model.config.rope_scaling else (batch, 1)
+    pos = torch.full(shape, start, device="cuda")
 
     def forward():
-        return thinker(inputs_embeds=x, past_key_values=cache, use_cache=True, cache_position=at, position_ids=pos).logits
+        return lm(inputs_embeds=x, past_key_values=cache, use_cache=True, cache_position=at, position_ids=pos).logits
 
     stream, graph = torch.cuda.Stream(), torch.cuda.CUDAGraph()
-    with fused_decoding(thinker):
+    with fused_decoding(lm):
         with torch.cuda.stream(stream):
             for _ in range(2):
                 cache.set_step(0)
@@ -131,7 +132,7 @@ def main():
     parser.add_argument("--steps", type=int, default=512)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    model, book = QwenOmni(args.model), PackedCodebook(args.codebook)
+    model, book = load_model(args.model), PackedCodebook(args.codebook)
     work = Workload(model, args.video)
     for context in args.contexts:
         for method in ("bf16", "lmtc"):

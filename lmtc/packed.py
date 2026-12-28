@@ -2,6 +2,7 @@ import math
 
 import numpy as np
 import torch
+from transformers.cache_utils import Cache
 
 from .build import load_kernel
 from .codec import D, G, RESIDUAL, SECTIONS, SEG_GROUPS, SPAN_MAX, TEXT, Codebook, cos_sin, plan, rotate, value_phase
@@ -126,10 +127,9 @@ def schedule(labels, pos, groups, segments, tail, steps, residual, protect):
     return segments, events, count, new_slots, live_lists, size + 1
 
 
-class PackedLMTCCache:
-    is_compileable = False
-
+class PackedLMTCCache(Cache):
     def __init__(self, codebook, labels, pos, steps, suffix=None, batch=1, residual=RESIDUAL):
+        super().__init__()
         self.book, self.batch, self.steps, self.decoded, self.auto = codebook, batch, steps, 0, True
         cb, device, H = codebook.cb, codebook.device, codebook.cb.heads
         labels, pos = np.asarray(labels, np.int64), np.asarray(pos, np.int64)

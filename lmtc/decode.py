@@ -79,15 +79,19 @@ def decode_layer(layer, x, cache, embeddings):
     a, (b, _, _) = layer.self_attn, x.shape
     y = add_norm(x, None, layer.input_layernorm)[1]
     q, k, v = (p(y).view(b, -1, a.head_dim) for p in (a.q_proj, a.k_proj, a.v_proj))
-    q, k = rotary(q, k, *embeddings, a.rope_scaling["mrope_section"])
+    if embeddings[0].dim() == 3:
+        embeddings, sections = [x[None] for x in embeddings], (a.head_dim // 2, 0)
+    else:
+        sections = a.rope_scaling["mrope_section"]
+    q, k = rotary(q, k, *embeddings, sections)
     y = a.o_proj(cache.attend(q, k, v, a.layer_idx).reshape(b, 1, -1))
     x, y = add_norm(y, x, layer.post_attention_layernorm)
     return x + layer.mlp.down_proj(silu_mul(layer.mlp.gate_proj(y), layer.mlp.up_proj(y)))
 
 
 @contextmanager
-def fused_decoding(thinker):
-    layers, norm = thinker.model.layers, thinker.model.norm
+def fused_decoding(lm):
+    layers, norm = lm.model.layers, lm.model.norm
 
     def wrap(layer, native):
         def forward(x, past_key_value=None, position_embeddings=None, use_cache=False, **kwargs):

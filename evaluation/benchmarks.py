@@ -120,7 +120,7 @@ def mmau_pro(root):
 def protocol(load, parse, questions, max_new_tokens, system=QWEN, **options):
     return dict(load=load, parse=parse, count=questions, max_new_tokens=max_new_tokens, system=system,
                 **{**dict(user_prefix=None, max_patches=768, total_patches=115200, decoder_threads=1, repeat_audio=False,
-                          full_audio=False, truncate_audio=True, closed_prefix=False), **options})
+                          full_audio=False, truncate_audio=True, closed_prefix=False, native_media=True), **options})
 
 
 BENCHMARKS = {
@@ -129,10 +129,12 @@ BENCHMARKS = {
                            total_patches=24576, repeat_audio=True),
     "omnivideobench": protocol(omnivideobench, parsers.omnivideobench, 1000, 1024),
     "avut": protocol(avut, parsers.avut, 1734, 1024, max_patches=128, decoder_threads=0, full_audio=True, closed_prefix=True,
+                     native_media=False,
                      system=QWEN + " Please analyze the video carefully and select the most appropriate answer from the given options."),
     "videomme": protocol(videomme, parsers.videomme, 2700, 1024, max_patches=128, decoder_threads=0, full_audio=True,
-                         closed_prefix=True),
-    "omnibench": protocol(omnibench, parsers.omnibench, 1142, 1024, None, truncate_audio=False, closed_prefix=True),
+                         closed_prefix=True, native_media=False),
+    "omnibench": protocol(omnibench, parsers.omnibench, 1142, 1024, None, truncate_audio=False, closed_prefix=True,
+                          native_media=False),
     "mmau_pro": protocol(mmau_pro, parsers.free_text, 5305, 512),
 }
 

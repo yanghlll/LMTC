@@ -1,4 +1,3 @@
-import tempfile
 from dataclasses import dataclass
 
 import numpy as np
@@ -8,7 +7,9 @@ from transformers.cache_utils import DynamicCache
 
 from lmtc.codec import AUDIO, VIDEO
 
-from .media import has_audio, read_audio, read_audio_polyphase, read_image, read_video
+from .benchmarks import QWEN
+from .media import has_audio, read_audio, read_audio_polyphase, read_clip, read_image, read_video
+from .model import OmniModel, from_bytes
 
 CHUNK = 16384
 TAIL = "<|im_end|>\n<|im_start|>assistant\n"
@@ -35,27 +36,16 @@ def chunked(forward):
     return run
 
 
-def share(cache):
-    return DynamicCache.from_legacy_cache(tuple(zip(cache.key_cache, cache.value_cache)))
-
-
-def from_bytes(read, data):
-    with tempfile.NamedTemporaryFile(suffix=data[1]) as f:
-        f.write(data[0])
-        f.flush()
-        return read(f.name)
-
-
-class QwenOmni:
+class QwenOmni(OmniModel):
     def __init__(self, path, device="cuda:0"):
         self.device = device
         self.processor = Qwen2_5OmniProcessor.from_pretrained(path)
         model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
             path, torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2", device_map=device)
         model.disable_talker()
-        self.thinker = model.eval().thinker
+        self.lm = self.thinker = model.eval().thinker
         self.thinker.lm_head.register_forward_pre_hook(lambda _, args: (args[0][:, -1:],))
-        self.layers = self.thinker.model.layers
+        self.config, self.layers = self.thinker.config.text_config, self.thinker.model.layers
         for layer in self.layers:
             layer.mlp.forward = chunked(layer.mlp.forward)
         self.tok = self.processor.tokenizer
@@ -78,7 +68,7 @@ class QwenOmni:
         if "image" in item:
             return ["image", "audio"], dict(images=[from_bytes(read_image, item["image"])], audio=[from_bytes(read_audio, item["audio"])]), False
         path = str(item["video"])
-        frames, duration = read_video(path, protocol["max_patches"], protocol["total_patches"], protocol["decoder_threads"])
+        frames, _, duration = read_video(path, protocol["max_patches"], protocol["total_patches"], protocol["decoder_threads"])
         if "audio" in item:
             return ["video", "audio"], dict(videos=[frames], audio=[read_audio(item["audio"])]), False
         if not has_audio(path):
@@ -92,6 +82,10 @@ class QwenOmni:
         kinds, media, interleaved = self.media(item, protocol)
         text = self.render(kinds, prompt, protocol["system"], protocol["user_prefix"])
         return self.encode(text, media, interleaved, 2.0, protocol["truncate_audio"], protocol["closed_prefix"])
+
+    def prepare_clip(self, path, prompt):
+        frames, wav, fps = read_clip(path)
+        return self.encode(self.render(["video"], prompt, QWEN, None), dict(videos=[frames], audio=[wav]), True, fps)
 
     def encode(self, text, media, interleaved, fps, truncate_audio=True, closed_prefix=False):
         extra = dict(audio_kwargs=dict(truncation=truncate_audio)) if "audio" in media else {}
@@ -129,14 +123,3 @@ class QwenOmni:
         head = slice(request.split, request.body)
         start = request.pos[:, request.body:request.body + 1]
         return torch.cat([request.ids[head], tail]), torch.cat([request.pos[:, head], start + torch.arange(len(tail))], 1)
-
-    def generate(self, ids, pos, cache, max_new_tokens, compress=None):
-        out = []
-        while True:
-            token = int(self.forward(ids, pos, cache).argmax())
-            if compress:
-                compress.process(cache)
-            if token in self.eos or len(out) == max_new_tokens:
-                return out
-            out.append(token)
-            ids, pos = torch.tensor([token]), pos[:, -1:].amax(0, keepdim=True).expand(3, 1) + 1

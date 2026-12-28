@@ -1,6 +1,7 @@
 import math
 
 import av
+import cv2
 import librosa
 import numpy as np
 import torch
@@ -62,7 +63,23 @@ def read_video(path, max_patches, total_patches, threads):
     high = max(min(max_patches * UNIT, total_patches * UNIT / len(frames) * 2), int(low * 1.05))
     size = smart_resize(*frames.shape[-2:], low, high)
     frames = resize(frames, list(size), interpolation=InterpolationMode.BICUBIC, antialias=True).float()
-    return frames, total / native_fps
+    return frames, [i / native_fps for i in sample(total, native_fps).tolist()], total / native_fps
+
+
+def read_clip(path, seconds=30.0):
+    import decord
+    reader = decord.VideoReader(path, num_threads=1)
+    native_fps = reader.get_avg_fps()
+    stop = min(len(reader), int(seconds * native_fps))
+    index = np.arange(0, stop, max(1, round(native_fps / 2)))
+    index = index[:len(index) // 2 * 2]
+    frames = reader.get_batch(index).asnumpy()
+    size = smart_resize(*frames.shape[1:3], 128 * UNIT, 128 * UNIT)
+    h, w = smart_resize(*size, 128 * UNIT, 768 * UNIT)
+    if frames.shape[1:3] != (h, w):
+        frames = np.stack([cv2.resize(f, (w, h), interpolation=cv2.INTER_AREA) for f in frames])
+    duration = stop / native_fps
+    return frames, read_audio(path, duration), len(index) / duration
 
 
 def has_audio(path):
