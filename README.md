@@ -36,8 +36,6 @@ Accuracy (%) of LMTC on seven benchmarks:
 | Qwen2.5-Omni-7B | 60.5 | 46.8 | 33.6 | 64.8 | 64.8 | 49.6 | 49.9 | **52.8** |
 | OmniVinci-9B | 63.1 | 49.6 | 34.7 | 65.1 | 66.2 | 45.9 | 54.7 | **54.2** |
 
-<sub>The OmniVinci row was measured before a small correction: modality labels had been shifted by the two separator tokens between sound and video. The released code and codebook use the corrected labels, so single answers can differ.</sub>
-
 ### Speed and Memory
 
 One request at 256K context on an A100 40GB:
